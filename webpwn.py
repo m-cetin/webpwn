@@ -34,10 +34,12 @@ from colorama import Fore, Style
 from sys import exit
 from bs4 import BeautifulSoup
 from unidecode import unidecode
-from taser import printx
-from taser.logx import setup_fileLogger,setup_consoleLogger
-from taser.proto.http import extract_webdomain,web_request,get_statuscode, WebSession
-from taser.utils import file_exists,delimiter2dict,delimiter2list,TaserTimeout
+from taser.logx import setup_file_logger,setup_cli_logger
+from taser.http import web_request,get_statuscode
+from taser.http.parser import URLParser
+from taser.utils import file_exists,delimiter2dict,delimiter2list,Timeout as TaserTimeout
+
+extract_webdomain = URLParser.extract_webdomain
 from datetime import datetime
 from time import sleep
 from alive_progress import alive_bar
@@ -1037,7 +1039,7 @@ def xing_dumper():
 	msuffix = "@" + input("What is the domain name for the email (e.g. google.com): ")
 	keyword = input("What is the name of the company you want to pwn (e.g. Google): ")
 	try:
-		for j in search(keyword+" xing",tld="co.in",num=5,stop=10,pause=1, lang="en"):
+		for j in search(keyword + " xing", num_results=5, lang="en", sleep_interval=1):
 			 progress_bar()
 			 global key_word
 			 if j.startswith('https://www.xing.com/pages'):
@@ -1415,68 +1417,67 @@ def crosslinked(args):
 			logger.success("{:30} - {}".format(data['first']+" "+data['last'], data['title']))
 		ledger.info(id)
 
-def emailExistsOutlook(email):
+# GetCredentialType is Microsoft's unauthenticated "does this account exist?" endpoint.
+MICROSOFT_GETCREDENTIALTYPE = "https://login.microsoftonline.com/common/GetCredentialType"
+
+# Values of IfExistsResult. Only 0 is a confirmed mailbox. 5 and 6 mean the
+# tenant recognises the address but the sign-in flow diverges (different
+# credential type / realm), so they are reported, never shown as "verified".
+IFEXISTS_VERDICTS = {
+    0: "exists",
+    1: "not_found",
+    5: "exists_other_credential",
+    6: "exists_other_realm",
+}
+
+
+def queryCredentialType(email, max_jitter=0.1):
+    """Send one address to Microsoft and return the parsed JSON reply (or None)."""
+    time.sleep(random.uniform(0, 1) + random.uniform(0, max_jitter))
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0.4606.61 Safari/537.36",
+        "X-Requested-With": "XMLHttpRequest"
+    }
     try:
-        # Delay between requests
-        delay = random.uniform(0, 1)
-        # Maximum jitter to add to the delay
-        max_jitter = 0.1
+        response = requests.post(MICROSOFT_GETCREDENTIALTYPE, json={"Username": email}, headers=headers, timeout=30)
+        if response.status_code != 200:
+            return None
+        return response.json()
+    except (requests.exceptions.RequestException, ValueError):
+        # A single throttle must not abort the whole enumeration run.
+        print(f"{Fore.RED}[-] Request failed for {email}, probably rate-limited. Continuing.{Style.RESET_ALL}")
+        return None
 
-        # Random jitter
-        jitter = random.uniform(0, max_jitter)
-        time.sleep(delay + jitter)
 
-        # Define User-Agent header
-        user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0.4606.61 Safari/537.36"
-
-        # Define additional HTTP headers
-        headers = {
-            "User-Agent": user_agent,
-            "X-Requested-With": "XMLHttpRequest"
-        }
-
-        get_credential_type_url = "https://login.microsoftonline.com/common/GetCredentialType"
-
-        # Check if user account exists in Azure AD.
-        response = requests.post(get_credential_type_url, json={"Username": email}, headers=headers)
-
-        # Check if the account exists in Azure AD
-        if response.status_code == 200 and response.json().get("IfExistsResult") in [0, 5, 6]:
-            # Parse the JSON response
-            json_response = response.json()
-            if json_response.get("IfExistsResult") == 0:
-                print(f"{Fore.GREEN}++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
-                print(f"BOOM! SUCCESS: {Fore.YELLOW}{email}{Fore.GREEN}")      
-                print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++" + Style.RESET_ALL)
-                print(f"Verified via Outlook: IfExistsResult: 0 (Valid Email Address)\n")
-                return True
-            elif json_response.get("IfExistsResult") == 5:
-                print(f"{Fore.GREEN}++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
-                print(f"BOOM! SUCCESS: {Fore.YELLOW}{email}{Fore.GREEN}")
-                print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++" + Style.RESET_ALL)
-                print(f"Verified via Outlook: IfExistsResult: 5 (Valid Email Address)\n")
-                return True
-            elif json_response.get("IfExistsResult") == 6:
-                print(f"{Fore.GREEN}++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
-                print(f"BOOM! SUCCESS: {Fore.YELLOW}{email}{Fore.GREEN}")
-                print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++" + Style.RESET_ALL)
-                print(f"Verified via Outlook: IfExistsResult: 6 (Valid Email Address)\n")
-                return True
-
+def emailExistsOutlook(email):
+    """True only when Microsoft confirms the mailbox itself (IfExistsResult 0)."""
+    data = queryCredentialType(email)
+    if not data:
         return False
 
-    except requests.exceptions.RequestException as e:
-        print(f"{Fore.RED}[-] You are probably rate-limited. Try changing your IP.{Style.RESET_ALL}")
-        exit()
-	
+    code = data.get("IfExistsResult")
+    verdict = IFEXISTS_VERDICTS.get(code, "unknown")
+    if verdict != "exists":
+        return False
+
+    print(f"{Fore.GREEN}++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
+    print(f"BOOM! SUCCESS: {Fore.YELLOW}{email}{Fore.GREEN}")
+    print("++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++" + Style.RESET_ALL)
+    print(f"Verified via Outlook: IfExistsResult: {code} (Valid Email Address)\n")
+    return True
 def getTheirMails():
     # Prompt user for employee's full name and domain
     full_name = input("Enter the full name of the employee: ")
     domain = input("Enter the domain name for emails (e.g., @company.com): ")
     print("Slowing down the requests a bit to avoid getting blocked by Microsoft. PLEASE BE PATIENT!")
 
-    # Extract first name and last name
-    first_name, last_name = full_name.lower().split(" ")
+    # Accept "First [Middle...] Last". Middle names and patronymics are dropped
+    # because they do not appear in the usual address patterns.
+    name_parts = full_name.lower().split()
+    if len(name_parts) < 2:
+        print(f"{Fore.RED}[-] Please provide at least a first and a last name.{Style.RESET_ALL}")
+        return
+    first_name, last_name = name_parts[0], name_parts[-1]
     first_name = first_name.replace("ä", "ae").replace("ü", "ue").replace("ö", "oe").replace("ß", "ss")
     last_name = last_name.replace("ä", "ae").replace("ü", "ue").replace("ö", "oe").replace("ß", "ss")
 
@@ -1544,8 +1545,9 @@ def getTheirMails():
             f"{first_name}_{last_name}{domain}"
         ]
 
-    # Combine first name and last name patterns
-    email_patterns = first_name_patterns + last_name_patterns
+    # Combine, dropping duplicates (both lists are usually identical, which
+    # doubled every request against the tenant for no benefit)
+    email_patterns = list(dict.fromkeys(first_name_patterns + last_name_patterns))
 
     # Print colored output
     found_email = False
@@ -1570,45 +1572,23 @@ def getTheirMails():
         print(f"{Fore.RED}No email found for the provided naming convention.{Style.RESET_ALL}")
 
 def emailExists(email):
-    try:
-        # Delay between requests
-        delay = random.uniform(0, 1)
-        # Maximum jitter to add to the delay
-        max_jitter = 0.2
-
-        # Random jitter
-        jitter = random.uniform(0, max_jitter)
-        time.sleep(delay + jitter)
-
-        # Define User-Agent header
-        user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0.4606.61 Safari/537.36"
-
-        # Define additional HTTP headers
-        headers = {
-            "User-Agent": user_agent,
-            "X-Requested-With": "XMLHttpRequest"
-        }
-
-        get_credential_type_url = "https://login.microsoftonline.com/common/GetCredentialType"
-
-        # Check if user account exists in Azure AD.
-        response = requests.post(get_credential_type_url, json={"Username": email}, headers=headers)
-
-        # Check if the account exists in Azure AD
-        if response.status_code == 200 and response.json().get("IfExistsResult") == 0:
-            # Parse the XML response
-            xml_response = response.text
-            if "<IsFederatedNS>true</IsFederatedNS>" in xml_response:
-                federation_brand_name = xml_response.split("<FederationBrandName>")[1].split("</FederationBrandName>")[0]
-                return f"Unknown (Federated domain handled by {federation_brand_name})"
-            else:
-                return True
-
+    """Return True, a federation note, or False from one GetCredentialType call."""
+    data = queryCredentialType(email, max_jitter=0.2)
+    if not data:
         return False
 
-    except requests.exceptions.RequestException as e:
-        print(f"{Fore.RED}[-] You are probably rate-limited. Try changing your IP.{Style.RESET_ALL}")
-        exit()
+    code = data.get("IfExistsResult")
+    verdict = IFEXISTS_VERDICTS.get(code, "unknown")
+    if verdict == "exists":
+        # The endpoint answers in JSON; the old code looked for XML tags here and
+        # could therefore never detect a federated domain.
+        if data.get("IsFederatedNS") or data.get("FederationBrandName"):
+            brand = data.get("FederationBrandName") or "unknown"
+            return f"Unknown (Federated domain handled by {brand})"
+        return True
+    if verdict in ("exists_other_credential", "exists_other_realm"):
+        print(f"{Fore.YELLOW}[~] {email}: IfExistsResult {code} ({verdict}) - address known to the tenant, mailbox not confirmed{Style.RESET_ALL}")
+    return False
 
 if 0 == 0:
 	args = argparse.ArgumentParser(description="", formatter_class=argparse.RawTextHelpFormatter, usage=argparse.SUPPRESS)
@@ -1624,7 +1604,7 @@ if 0 == 0:
 	s.add_argument("--safe", dest="safe", action='store_true',help="Only parse names with company in title (Reduces false positives)")
 
 	o = args.add_argument_group("Output arguments")
-	o.add_argument('-f', dest='nformat', type=str, help='Format names, ex: \'domain\{f}{last}\', \'{first}.{last}@domain.com\'')
+	o.add_argument('-f', dest='nformat', type=str, help='Format names, ex: \'domain\\{f}{last}\', \'{first}.{last}@domain.com\'')
 	o.add_argument('-o', dest='outfile', type=str, default='names.txt', help='Change name of output file (default=names.txt')
 
 	p = args.add_argument_group("Proxy arguments")
@@ -1633,8 +1613,8 @@ if 0 == 0:
 	pr.add_argument('--proxy-file', dest='proxy', default=False, type=lambda x: file_exists(args, x), help='Load proxies from file for rotation')
 	args = args.parse_args()
 
-	logger = setup_consoleLogger(logging.DEBUG if args.debug else logging.INFO)
-	ledger = setup_fileLogger(args.outfile, mode='w')
+	logger = setup_cli_logger(logging.DEBUG if args.debug else logging.INFO)
+	ledger = setup_file_logger(args.outfile, mode='w')
 	setattr(args, 'header', delimiter2dict(args.header))
 	setattr(args, 'engine', delimiter2list(args.engine))
 
@@ -1648,12 +1628,12 @@ def cleanup():
 		os.popen("sort -u --ignore-case recon/fullname-emails.txt -o recon/fullname-emails.txt 2>/dev/null")
 		os.popen("cat recon/fullname-emails.txt | awk -F\".\" '{print substr($1,1,1),$2,$3}' OFS='.' > recon/emails.txt 2>/dev/null")
 		os.popen("cat recon/fullname-emails.txt | awk -F\".\" '{print substr($1,1,1),$2,\".\"$3}' OFS='' > recon/fl-emails.txt 2>/dev/null")
-		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\.//g' > recon/samaccountname-full.txt")
-		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\.//g' | sed 's/.$//g' > recon/samaccountname-minus1.txt")
-		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\.//g' | sed 's/..$//g' > recon/samaccountname-minus2.txt")
-		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\.//g' | sed 's/...$//g' > recon/samaccountname-minus3.txt")
-		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\.//g' | sed 's/....$//g' > recon/samaccountname-minus4.txt")
-		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\.//g' | sed 's/.....$//g' > recon/samaccountname-minus5.txt")
+		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\\.//g' > recon/samaccountname-full.txt")
+		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\\.//g' | sed 's/.$//g' > recon/samaccountname-minus1.txt")
+		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\\.//g' | sed 's/..$//g' > recon/samaccountname-minus2.txt")
+		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\\.//g' | sed 's/...$//g' > recon/samaccountname-minus3.txt")
+		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\\.//g' | sed 's/....$//g' > recon/samaccountname-minus4.txt")
+		os.popen("cat recon/fl-emails.txt | cut -d'@' -f1 | sed 's/\\.//g' | sed 's/.....$//g' > recon/samaccountname-minus5.txt")
 
 		pipe = os.popen("cat recon/fullname-emails.txt 2>/dev/null| wc -l | tr --delete '\n'")
 		output_counter_of_emails = pipe.readline()
@@ -1798,7 +1778,7 @@ def main_menu():
 									pass
 								# clean up wordlist
 								print("\n[+] Cleaning up the wordlist.\n")
-								run_cleanup = subprocess.getoutput('cat subdomains/tmp.txt | grep "\." | grep -v "[-]" | grep -v "___" | cut -d "]" -f2 | sed "s/^[ \\\\t]*//" | sort -u > subdomains/domains.txt')
+								run_cleanup = subprocess.getoutput('cat subdomains/tmp.txt | grep "\\." | grep -v "[-]" | grep -v "___" | cut -d "]" -f2 | sed "s/^[ \\\\t]*//" | sort -u > subdomains/domains.txt')
 								delete_tmp_file = subprocess.getoutput('rm -rf subdomains/tmp.txt')	
 								print(Fore.GREEN + "[+] Saved results to subdomains/domains.txt")
 								print(Fore.RESET)
